@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<title>Galaxy Pro - Cinematic Zoom Experience</title>
+<style>
+    body { margin:0; overflow:hidden; background:#000; cursor: crosshair; }
+</style>
+<script type="importmap">
+{
+  "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.152.2/build/three.module.js" }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from "three";
+import { EffectComposer } from "https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/postprocessing/UnrealBloomPass.js";
+
+const config = {
+    numSystems: 18,
+    minStarCount: 8000,
+    maxStarCount: 18000,
+    globalRotationSpeed: 0.0001,
+    systemSelfRotation: 0.0008, // Tốc độ mặc định
+    zoomRotationMultiplier: 2.5, // Tốc độ xoay nhanh hơn khi zoom (2.5 lần)
+    nebulaOpacity: 0.18,
+    sparkleOpacity: 0.85,
+    coreWhiteIntensity: 0.45,
+    bloomStrength: 1.5,
+    bgBrightness: 0.05,
+    refreshInterval: 6 * 60 * 1000,
+    diagonalSpan: 1200,
+    diagonalScatter: 250
+};
+
+// --- SHADERS ---
+const blurVertexShader = `attribute float size; attribute vec3 customColor; attribute float twinklePhase; varying vec3 vColor; varying float vOpacity; uniform float time; void main() { vColor = customColor; vec4 mvPosition = viewMatrix * modelMatrix * vec4(position, 1.0); float pulse = 0.7 + 0.3 * sin(time * 0.5 + twinklePhase); vOpacity = (0.2 + 0.8 * smoothstep(-25.0, 15.0, position.z)) * pulse; gl_PointSize = size * (400.0 / -mvPosition.z); gl_Position = projectionMatrix * mvPosition; }`;
+const blurFragmentShader = `varying vec3 vColor; varying float vOpacity; uniform float globalOpacity; void main() { vec2 cxy = 2.0 * gl_PointCoord - 1.0; float r = dot(cxy, cxy); if (r > 1.0) discard; gl_FragColor = vec4(vColor, vOpacity * globalOpacity * pow(1.0 - r, 2.0)); }`;
+const sparkleVertexShader = `attribute float size; attribute vec3 customColor; attribute float twinklePhase; attribute float shapeType; varying vec3 vColor; varying float vTwinkle; varying float vShape; uniform float time; void main() { vColor = customColor; vShape = shapeType; vec4 mvPosition = viewMatrix * modelMatrix * vec4(position, 1.0); vTwinkle = 0.4 + 0.6 * pow(sin(time * 4.0 + twinklePhase), 2.0); gl_PointSize = size * (350.0 / -mvPosition.z); gl_Position = projectionMatrix * mvPosition; }`;
+const sparkleFragmentShader = `varying vec3 vColor; varying float vTwinkle; varying float vShape; uniform float globalOpacity; void main() { vec2 cxy = 2.0 * gl_PointCoord - 1.0; float r = dot(cxy, cxy); float alpha = 0.0; if (vShape < 0.5) { float line1 = smoothstep(0.08, 0.0, abs(cxy.x)) * smoothstep(0.9, 0.0, abs(cxy.y)); float line2 = smoothstep(0.08, 0.0, abs(cxy.y)) * smoothstep(0.9, 0.0, abs(cxy.x)); alpha = max(line1, line2) + smoothstep(0.2, 0.0, r); } else if (vShape < 1.5) { alpha = smoothstep(1.0, 0.0, r); } else { alpha = smoothstep(0.5, 0.0, r); } gl_FragColor = vec4(vColor, vTwinkle * alpha * globalOpacity); }`;
+
+let scene, camera, renderer, composer, galaxyAxis, systems = [], bgSphere;
+let raycaster = new THREE.Raycaster(), mouse = new THREE.Vector2();
+let mouseX = 0, mouseY = 0;
+let isZoomed = null;
+
+const defaultCamPos = new THREE.Vector3(0, 450, 1150);
+const targetCameraPos = defaultCamPos.clone();
+const targetLookAt = new THREE.Vector3(0, 0, 0);
+const currentLookAt = new THREE.Vector3(0, 0, 0);
+
+function init() {
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 15000);
+    camera.position.copy(defaultCamPos);
+
+    renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.2));
+    renderer.setSize(innerWidth, innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    galaxyAxis = new THREE.Group();
+    scene.add(galaxyAxis);
+
+    new THREE.TextureLoader().load("background_galaxy.jpg", (tex) => {
+        const bgGeo = new THREE.SphereGeometry(6500, 32, 32);
+        bgGeo.scale(-1, 1, 1);
+        bgSphere = new THREE.Mesh(bgGeo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: config.bgBrightness, depthWrite: false }));
+        scene.add(bgSphere);
+    });
+
+    composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+    composer.addPass(new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), config.bloomStrength, 0.4, 0.85));
+
+    createDiagonalUniverse();
+    animate();
+
+    window.addEventListener('mousemove', (e) => {
+        mouseX = (e.clientX / innerWidth) * 2 - 1;
+        mouseY = -(e.clientY / innerHeight) * 2 + 1;
+        mouse.x = mouseX; mouse.y = mouseY;
+    });
+
+    window.addEventListener('dblclick', () => {
+        raycaster.setFromCamera(mouse, camera);
+        const hits = raycaster.intersectObjects(systems.map(s => s.hitArea));
+        if (hits.length > 0) {
+            isZoomed = systems.find(s => s.hitArea === hits[0].object);
+        } else {
+            isZoomed = null;
+            targetLookAt.set(0, 0, 0);
+            targetCameraPos.copy(defaultCamPos);
+        }
+    });
+
+    setInterval(cleanupAndRestart, config.refreshInterval);
+}
+
+async function createDiagonalUniverse() {
+    for(let i=0; i < config.numSystems; i++) {
+        const sys = createStarSystem();
+        let t = (i / (config.numSystems - 1)) - 0.5;
+        const posX = t * config.diagonalSpan;
+        const posY = t * (config.diagonalSpan * 0.55);
+        const posZ = (Math.random() - 0.5) * 600;
+        sys.group.position.set(posX + (Math.random()-0.5)*250, posY + (Math.random()-0.5)*250, posZ);
+        const randomScale = 0.7 + Math.random() * 1.3;
+        sys.group.scale.set(randomScale, randomScale, randomScale);
+        galaxyAxis.add(sys.group);
+        systems.push(sys);
+        await new Promise(r => setTimeout(r, 180)); 
+    }
+}
+
+function cleanupAndRestart() {
+    systems.forEach(sys => {
+        galaxyAxis.remove(sys.group);
+        sys.group.traverse(obj => {
+            if (obj.geometry) obj.geometry.dispose();
+            if (obj.material) {
+                if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
+                else obj.material.dispose();
+            }
+        });
+    });
+    systems = [];
+    isZoomed = null;
+    createDiagonalUniverse();
+}
+
+function createStarSystem() {
+    const group = new THREE.Group();
+    const count = Math.floor(Math.random() * (config.maxStarCount - config.minStarCount + 1)) + config.minStarCount;
+    const isElliptical = Math.random() > 0.4;
+    const baseRadius = 22 + Math.random() * 25;
+    const stretchX = isElliptical ? (1.5 + Math.random() * 1.2) : 1.0;
+    const hitArea = new THREE.Mesh(new THREE.SphereGeometry(baseRadius * stretchX * 1.3, 8, 8), new THREE.MeshBasicMaterial({ visible: false }));
+    group.add(hitArea);
+
+    const hue = Math.random();
+    const colorMain = new THREE.Color().setHSL(hue, 0.8, 0.6);
+    const colorAlt = new THREE.Color().setHSL((hue + 0.12) % 1.0, 0.9, 0.4);
+
+    const pos = new Float32Array(count * 3);
+    const col = new Float32Array(count * 3);
+    const szB = new Float32Array(count);
+    const szS = new Float32Array(count);
+    const phases = new Float32Array(count);
+    const shapes = new Float32Array(count);
+
+    for (let i = 0; i < count; i++) {
+        let d = Math.pow(Math.random(), 0.75);
+        let angle = ((i % 3) * (Math.PI * 2 / 3)) + (d * 4.8) + (Math.random()-0.5) * 1.5;
+        let rx = Math.cos(angle) * d * baseRadius * stretchX;
+        let rz = Math.sin(angle) * d * baseRadius;
+        let y = (Math.random() - 0.5) * baseRadius * 0.15 * (1.2 - d);
+        pos[i*3] = rx; pos[i*3+1] = y; pos[i*3+2] = rz;
+        let c = new THREE.Color();
+        if (d < 0.1) c.setRGB(1, 1, 1).lerp(colorMain, 1.0 - config.coreWhiteIntensity);
+        else c.copy(colorMain).lerp(colorAlt, d);
+        col[i*3] = c.r; col[i*3+1] = c.g; col[i*3+2] = c.b;
+        szB[i] = 1.8 + Math.random() * 4.5; szS[i] = 0.7 + Math.random() * 2.8;
+        phases[i] = Math.random() * 20;
+        let rs = Math.random();
+        shapes[i] = rs < 0.3 ? 0 : (rs < 0.7 ? 1 : 2);
+    }
+
+    const geoB = new THREE.BufferGeometry();
+    geoB.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geoB.setAttribute('customColor', new THREE.BufferAttribute(col, 3));
+    geoB.setAttribute('size', new THREE.BufferAttribute(szB, 1));
+    geoB.setAttribute('twinklePhase', new THREE.BufferAttribute(phases, 1));
+
+    const geoS = new THREE.BufferGeometry();
+    geoS.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geoS.setAttribute('customColor', new THREE.BufferAttribute(col, 3));
+    geoS.setAttribute('size', new THREE.BufferAttribute(szS, 1));
+    geoS.setAttribute('twinklePhase', new THREE.BufferAttribute(phases, 1));
+    geoS.setAttribute('shapeType', new THREE.BufferAttribute(shapes, 1));
+
+    const matB = new THREE.ShaderMaterial({
+        uniforms: { time: { value: 0 }, globalOpacity: { value: config.nebulaOpacity } },
+        vertexShader: blurVertexShader, fragmentShader: blurFragmentShader,
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+    });
+
+    const matS = new THREE.ShaderMaterial({
+        uniforms: { time: { value: 0 }, globalOpacity: { value: config.sparkleOpacity } },
+        vertexShader: sparkleVertexShader, fragmentShader: sparkleFragmentShader,
+        transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+    });
+
+    group.add(new THREE.Points(geoB, matB));
+    group.add(new THREE.Points(geoS, matS));
+    group.rotation.set(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
+
+    return { group, hitArea, radius: baseRadius * stretchX, matB, matS };
+}
+
+function animate() {
+    requestAnimationFrame(animate);
+    const time = Date.now() * 0.001;
+
+    // QUẢN LÝ TỐC ĐỘ CAMERA & DI CHUYỂN
+    let camLerpSpeed = 0.03; // Mặc định
+    let lookAtLerpSpeed = 0.06;
+
+    if (isZoomed) {
+        // Trạng thái ZOOM: Làm chậm chuyển động camera (0.02) để tạo cảm giác lắng đọng
+        camLerpSpeed = 0.02; 
+        lookAtLerpSpeed = 0.03;
+
+        const worldPos = new THREE.Vector3();
+        isZoomed.group.getWorldPosition(worldPos);
+        targetLookAt.lerp(worldPos, lookAtLerpSpeed);
+        
+        // Vị trí camera khi zoom: Di chuyển chậm tới điểm xem
+        const camOffset = new THREE.Vector3(0, isZoomed.radius * 0.7, isZoomed.radius * 3.2).applyQuaternion(isZoomed.group.quaternion);
+        targetCameraPos.lerp(worldPos.clone().add(camOffset), camLerpSpeed);
+    } else {
+        // Trạng thái NHÌN TỔNG THỂ: Camera linh hoạt hơn
+        targetCameraPos.x = defaultCamPos.x + mouseX * 100;
+        targetCameraPos.y = defaultCamPos.y - mouseY * 100;
+    }
+
+    camera.position.lerp(targetCameraPos, camLerpSpeed);
+    currentLookAt.lerp(targetLookAt, lookAtLerpSpeed);
+    camera.lookAt(currentLookAt);
+
+    galaxyAxis.rotation.y += config.globalRotationSpeed;
+
+    systems.forEach(sys => {
+        // TỐC ĐỘ XOAY THIÊN HÀ: Nhanh hơn khi đang được Zoom vào
+        let rotationSpeed = config.systemSelfRotation;
+        if (isZoomed && sys === isZoomed) {
+            rotationSpeed *= config.zoomRotationMultiplier;
+        }
+        
+        sys.group.rotation.y += rotationSpeed;
+        sys.matB.uniforms.time.value = time;
+        sys.matS.uniforms.time.value = time;
+    });
+    composer.render();
+}
+
+init();
+
+window.addEventListener("resize", () => {
+    camera.aspect = innerWidth/innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+    composer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
